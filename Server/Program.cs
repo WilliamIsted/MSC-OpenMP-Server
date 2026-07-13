@@ -1,16 +1,26 @@
 using System.Collections.Concurrent;
 using System.Net.WebSockets;
+using System.Threading.Channels;
 using MscOpenMp.Server.Relay;
 
 namespace MscOpenMp.Server;
 
 public class WsGameServer : IRelayEvents
 {
+    // Per-peer sequential outbound queue: preserves exact Send() call order and lets
+    // Disconnect() request a close that only happens after all queued frames flush.
+    sealed class OutboundQueue
+    {
+        public readonly Channel<byte[]> Channel = System.Threading.Channels.Channel.CreateUnbounded<byte[]>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        public volatile bool CloseOnDrain;
+    }
+
     readonly int _port;
     readonly RelayCore _relay;
     readonly object _lock = new();                       // RelayCore is not thread-safe
     readonly ConcurrentDictionary<int, WebSocket> _sockets = new();
-    readonly ConcurrentDictionary<int, SemaphoreSlim> _sendLocks = new();
+    readonly ConcurrentDictionary<int, OutboundQueue> _queues = new();
     WebApplication? _app;
     int _nextPeerId;
 
@@ -37,7 +47,9 @@ public class WsGameServer : IRelayEvents
         using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
         int peerId = Interlocked.Increment(ref _nextPeerId);
         _sockets[peerId] = ws;
-        _sendLocks[peerId] = new SemaphoreSlim(1, 1);
+        var queue = new OutboundQueue();
+        _queues[peerId] = queue;
+        _ = RunOutboundQueue(peerId, ws, queue);
         lock (_lock) _relay.OnPeerConnected(peerId);
 
         var buf = new byte[128 * 1024];
@@ -64,36 +76,49 @@ public class WsGameServer : IRelayEvents
         finally
         {
             _sockets.TryRemove(peerId, out _);
-            _sendLocks.TryRemove(peerId, out var sl); sl?.Dispose();
+            // Peer is gone (socket dying or already closed): complete the queue without
+            // requesting a close — the consumer must not attempt to close an already-dead socket.
+            if (_queues.TryRemove(peerId, out var deadQueue)) deadQueue.Channel.Writer.TryComplete();
             lock (_lock) _relay.OnPeerDisconnected(peerId);
         }
     }
 
-    // IRelayEvents — called under _lock; sends fire-and-forget, serialized per peer
+    // Single long-running consumer per peer: reads queued frames sequentially so that
+    // Send() call order is preserved exactly, and drains fully before any requested close.
+    static async Task RunOutboundQueue(int peerId, WebSocket ws, OutboundQueue queue)
+    {
+        try
+        {
+            await foreach (var frame in queue.Channel.Reader.ReadAllAsync())
+            {
+                try { await ws.SendAsync(frame, WebSocketMessageType.Binary, true, CancellationToken.None); }
+                catch (Exception) { /* dying socket; receive loop cleans up */ }
+            }
+        }
+        catch (Exception) { /* channel/reader failure; nothing more to do */ }
+
+        if (queue.CloseOnDrain)
+        {
+            try { await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "rejected", CancellationToken.None); }
+            catch (Exception) { /* already closing/closed, or dying socket */ }
+        }
+    }
+
+    // IRelayEvents — called under _lock; enqueue is non-blocking and preserves call order
     public void Send(int peerId, byte[] frame)
     {
-        if (!_sockets.TryGetValue(peerId, out var ws) || !_sendLocks.TryGetValue(peerId, out var sl)) return;
-        _ = Task.Run(async () =>
-        {
-            await sl.WaitAsync();
-            try { await ws.SendAsync(frame, WebSocketMessageType.Binary, true, CancellationToken.None); }
-            catch (Exception) { /* dying socket; receive loop cleans up */ }
-            finally { sl.Release(); }
-        });
+        if (_queues.TryGetValue(peerId, out var queue)) queue.Channel.Writer.TryWrite(frame);
     }
 
     public void Disconnect(int peerId)
     {
-        if (!_sockets.TryGetValue(peerId, out var ws) || !_sendLocks.TryGetValue(peerId, out var sl)) return;
-        _ = Task.Run(async () =>
+        // Mark close-on-drain, then complete the writer: the consumer finishes flushing any
+        // already-queued frames (e.g. a Reject) before closing the socket, deterministically.
+        if (_queues.TryGetValue(peerId, out var queue))
         {
-            // Wait for any pending Send (e.g. a Reject frame) to flush before closing,
-            // so the close doesn't race ahead of the data on the same WebSocket.
-            await sl.WaitAsync();
-            try { await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "rejected", CancellationToken.None); }
-            catch (Exception) { /* dying socket; receive loop cleans up */ }
-            finally { sl.Release(); }
-        });
+            queue.CloseOnDrain = true;
+            queue.Channel.Writer.TryComplete();
+        }
     }
 }
 

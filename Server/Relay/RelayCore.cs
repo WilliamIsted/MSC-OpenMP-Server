@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using MscOpenMp.Protocol;
+using ProtocolRelay = MscOpenMp.Protocol.Relay;
 
 namespace MscOpenMp.Server.Relay
 {
@@ -21,14 +22,14 @@ namespace MscOpenMp.Server.Relay
         {
             if (!_peers.TryGetValue(peerId, out var p)) return;
             _peers.Remove(peerId);
-            if (p.Joined) BroadcastJoined(new MscOpenMp.Protocol.PeerLeft { Id = (uint)peerId }.Encode(), -1);
+            if (p.Joined) BroadcastJoined(new PeerLeft { Id = (uint)peerId }.Encode(), -1);
         }
 
         public void OnPeerMessage(int peerId, byte[] frame)
         {
             if (!_peers.TryGetValue(peerId, out var p)) return;
             int off = 0;
-            if (!MscOpenMp.Protocol.Frame.TryDecode(frame, frame.Length, ref off, out var type, out var payload))
+            if (!Frame.TryDecode(frame, frame.Length, ref off, out var type, out var payload))
             { Drop(peerId); return; }
             try
             {
@@ -41,19 +42,19 @@ namespace MscOpenMp.Server.Relay
         void HandleHello(Peer p, byte type, byte[] payload)
         {
             if (type != MsgType.Hello) { RejectPeer(p.Id, "expected HELLO"); return; }
-            var hello = MscOpenMp.Protocol.Hello.Decode(new MscOpenMp.Protocol.PacketReader(payload));
+            var hello = Hello.Decode(new PacketReader(payload));
             if (hello.Version != ProtocolInfo.Version)
             { RejectPeer(p.Id, $"protocol version {ProtocolInfo.Version} required"); return; }
             if (CountJoined() >= _maxPlayers) { RejectPeer(p.Id, "server full"); return; }
 
-            var existing = new List<MscOpenMp.Protocol.PeerInfo>();
+            var existing = new List<PeerInfo>();
             foreach (var kv in _peers)
                 if (kv.Value.Joined)
-                    existing.Add(new MscOpenMp.Protocol.PeerInfo { Id = (uint)kv.Key, Name = kv.Value.Name, ClientVersion = kv.Value.ClientVersion });
+                    existing.Add(new PeerInfo { Id = (uint)kv.Key, Name = kv.Value.Name, ClientVersion = kv.Value.ClientVersion });
 
             p.Name = hello.Name; p.ClientVersion = hello.ClientVersion; p.Joined = true;
-            _out.Send(p.Id, new MscOpenMp.Protocol.Welcome { PeerId = (uint)p.Id, Peers = existing.ToArray() }.Encode());
-            BroadcastJoined(new MscOpenMp.Protocol.PeerJoined { Id = (uint)p.Id, Name = p.Name, ClientVersion = p.ClientVersion }.Encode(), p.Id);
+            _out.Send(p.Id, new Welcome { PeerId = (uint)p.Id, Peers = existing.ToArray() }.Encode());
+            BroadcastJoined(new PeerJoined { Id = (uint)p.Id, Name = p.Name, ClientVersion = p.ClientVersion }.Encode(), p.Id);
         }
 
         void Handle(Peer p, byte type, byte[] payload)
@@ -61,12 +62,12 @@ namespace MscOpenMp.Server.Relay
             switch (type)
             {
                 case MsgType.ChatSend:
-                    var chat = MscOpenMp.Protocol.ChatSend.Decode(new MscOpenMp.Protocol.PacketReader(payload));
-                    BroadcastJoined(new MscOpenMp.Protocol.Chat { FromId = (uint)p.Id, Text = chat.Text }.Encode(), -1);
+                    var chat = ChatSend.Decode(new PacketReader(payload));
+                    BroadcastJoined(new Chat { FromId = (uint)p.Id, Text = chat.Text }.Encode(), -1);
                     break;
                 case MsgType.Relay:
-                    var rel = MscOpenMp.Protocol.Relay.Decode(new MscOpenMp.Protocol.PacketReader(payload));
-                    BroadcastJoined(new MscOpenMp.Protocol.Relayed { FromId = (uint)p.Id, Channel = rel.Channel, Payload = rel.Payload }.Encode(), p.Id);
+                    var rel = ProtocolRelay.Decode(new PacketReader(payload));
+                    BroadcastJoined(new Relayed { FromId = (uint)p.Id, Channel = rel.Channel, Payload = rel.Payload }.Encode(), p.Id);
                     break;
                 default:
                     break; // unknown types ignored: relay never needs updating for new client features
@@ -83,7 +84,7 @@ namespace MscOpenMp.Server.Relay
         }
 
         void RejectPeer(int peerId, string reason)
-        { _out.Send(peerId, new MscOpenMp.Protocol.Reject { Reason = reason }.Encode()); Drop(peerId); }
+        { _out.Send(peerId, new Reject { Reason = reason }.Encode()); Drop(peerId); }
 
         void Drop(int peerId) { _peers.Remove(peerId); _out.Disconnect(peerId); }
     }
